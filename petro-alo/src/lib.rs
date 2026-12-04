@@ -6,11 +6,14 @@ use std::fmt;
 
 use petro_chunked::chunk::Chunk;
 use petro_chunked::cursor::{Cursor, FromCursor};
-use petro_chunked::error::message::{FormatDescription, NamedChunk, named_chunk, typed_chunk};
+use petro_chunked::error::message::{
+    FormatDescription, NamedChunk, WhileDecoding, named_chunk, typed_chunk,
+};
 use petro_chunked::error::{
     ChunkError, ChunkErrorKind, RequireExt, for_each_unanchored_ctx, with_unanchored_context,
 };
 use petro_chunked::one_of;
+use tracing::warn;
 
 use crate::animations::{AlaRoot, BoneAnimation};
 use crate::connections::{Connections, ObjectConnection, ProxyConnection};
@@ -40,9 +43,30 @@ pub struct AloFile {
 }
 
 impl AloFile {
-    /// Parse an AloFile from a slice containing the full file.
+    /// Parse an [`AloFile`] from a slice containing the full file, returning an error if unused
+    /// trailing bytes remain after the file's root structure.
     pub fn parse(bytes: &[u8]) -> Result<Self, ChunkError> {
         petro_chunked::decode::<Self>(bytes)
+    }
+
+    /// Parse an [`AloFile`] from a slice, emitting a [`tracing::warn!`] instead of returning an
+    /// error if trailing bytes remain after the end of the file's root structure.
+    ///
+    /// Some community-edited models leave stale un-truncated bytes after the final `Connections`
+    /// (`0x00000600`) chunk that the original engine ignores.
+    pub fn parse_allow_trailing(bytes: &[u8]) -> Result<Self, ChunkError> {
+        let mut cursor = Cursor::full_file(bytes);
+        let res = cursor.take()?;
+        if !cursor.is_empty() {
+            let offset = cursor.pos();
+            let trailing_bytes = cursor.take_all().len();
+            warn!(
+                offset,
+                trailing_bytes,
+                "ignoring {trailing_bytes} trailing bytes after ALO file at offset {offset}"
+            );
+        }
+        Ok(res)
     }
 }
 
@@ -60,17 +84,29 @@ impl<'b> FromCursor<'b> for AloFile {
     fn take_from(cursor: &mut Cursor<'b>) -> Result<Self, ChunkError> {
         const PARTICLES_CHUNK: NamedChunk<&str> = named_chunk(ids::PARTICLES, "Particles");
 
-        let mut skeleton = None;
-        let mut objects = Vec::new();
-        let mut connections = None;
+        let first: Chunk = cursor.take()?;
+        let mut skeleton: Skeleton = match first.id() {
+            ids::PARTICLES => {
+                // We ignore particle systems for now.
+                return Ok(AloFile {
+                    skeleton: Skeleton::default(),
+                    objects: Vec::new(),
+                });
+            }
+            ids::SKELETON => first.decode_chunks()?,
+            _ => {
+                return Err(first
+                    .expected(one_of![typed_chunk::<Skeleton>(ids::SKELETON), PARTICLES_CHUNK,]));
+            }
+        };
 
+        let mut objects = Vec::new();
         while !cursor.is_empty() {
             let chunk: Chunk = cursor.take()?;
             match chunk.id() {
-                ids::SKELETON => chunk.collect_chunks(&mut skeleton)?,
                 ids::MESH => chunk.with_ctx(decoding_mesh(objects.len()), |chunk| {
                     let mesh = chunk.decode_chunks()?;
-                    validate_submesh_bone_mappings(&mesh, skeleton.as_ref())?;
+                    validate_submesh_bone_mappings(&mesh, &skeleton)?;
                     objects.push(Object::Mesh(mesh));
                     Ok(())
                 })?,
@@ -79,62 +115,41 @@ impl<'b> FromCursor<'b> for AloFile {
                     objects.push(Object::Light(light));
                     Ok(())
                 })?,
-                ids::CONNECTION => chunk.collect_chunks_with_name(
-                    typed_chunk::<Connections>(ids::CONNECTION),
-                    &mut connections,
-                    |cursor| {
-                        let connections = cursor.take()?;
-                        validate_and_apply_connections(
-                            &connections,
-                            skeleton.as_mut(),
-                            &mut objects,
-                        )?;
-                        Ok(connections)
-                    },
-                )?,
-                ids::PARTICLES => {
-                    // We ignore particle systems for now.
+                ids::CONNECTION => {
+                    chunk.decode_chunks_with_ctx(
+                        WhileDecoding(typed_chunk::<Connections>(ids::CONNECTION)),
+                        |cursor| {
+                            let connections = cursor.take()?;
+                            validate_and_apply_connections(
+                                &connections,
+                                &mut skeleton,
+                                &mut objects,
+                            )
+                        },
+                    )?;
+                    return Ok(AloFile { skeleton, objects });
                 }
                 _ => {
                     return Err(chunk.expected(one_of![
-                        typed_chunk::<Skeleton>(ids::SKELETON),
                         typed_chunk::<Mesh>(ids::MESH),
                         typed_chunk::<Light>(ids::LIGHT),
                         typed_chunk::<Connections>(ids::CONNECTION),
-                        PARTICLES_CHUNK,
                     ]));
                 }
             }
         }
+
         if !objects.is_empty() {
-            connections.require_chunk(ids::CONNECTION, cursor.pos())?;
+            None::<()>.require_chunk(ids::CONNECTION, cursor.pos())?;
         }
 
-        Ok(AloFile {
-            skeleton: skeleton.unwrap_or_default(),
-            objects,
-        })
+        Ok(AloFile { skeleton, objects })
     }
 }
 
-/// Validate submesh bone mappings. Requires skeleton to have been defined already.
-fn validate_submesh_bone_mappings(
-    mesh: &Mesh,
-    skeleton: Option<&Skeleton>,
-) -> Result<(), ChunkError> {
+/// Validate submesh bone mappings against the model's skeleton.
+fn validate_submesh_bone_mappings(mesh: &Mesh, skeleton: &Skeleton) -> Result<(), ChunkError> {
     for_each_unanchored_ctx(&mesh.submeshes, ValidatingSubmesh, |submesh| {
-        if submesh.bone_mappings.is_empty() {
-            return Ok(());
-        }
-        let skeleton = match skeleton {
-            Some(ref skeleton) => skeleton,
-            None => {
-                return Err(ChunkError::new_unanchored(
-                    ChunkErrorKind::InvalidChunkStructure,
-                    "submesh has bone mappings but skeleton has not been defined yet",
-                ));
-            }
-        };
         for &bone_idx in submesh.bone_mappings.iter() {
             if bone_idx >= skeleton.bones.len() {
                 return Err(ChunkError::new_unanchored(
@@ -153,22 +168,10 @@ fn validate_submesh_bone_mappings(
 /// Validate and apply all connections.
 fn validate_and_apply_connections(
     connections: &Connections,
-    skeleton: Option<&mut Skeleton>,
+    skeleton: &mut Skeleton,
     objects: &mut [Object],
 ) -> Result<(), ChunkError> {
     with_unanchored_context("while validating and applying connections", || {
-        if connections.objects.is_empty() && connections.proxies.is_empty() {
-            return Ok(());
-        }
-        let skeleton = match skeleton {
-            Some(skeleton) => skeleton,
-            None => {
-                return Err(ChunkError::new_unanchored(
-                    ChunkErrorKind::InvalidChunkStructure,
-                    "model defines connections, but skeleton has not been defined yet",
-                ));
-            }
-        };
         attach_objects(&connections.objects, skeleton, objects)?;
         attach_proxies(&connections.proxies, skeleton)?;
         Ok(())
@@ -552,5 +555,40 @@ mod tests {
         assert!(submesh.bone_mappings.is_empty());
         assert!(submesh.vertex_data.bone_indices.is_empty());
         assert!(submesh.vertex_data.bone_weights.is_empty());
+    }
+
+    #[test]
+    fn rejects_empty_input() {
+        let err = AloFile::parse(&[]).expect_err("empty slice should fail to parse");
+        assert_eq!(err.kind(), petro_chunked::error::ChunkErrorKind::WrongDataLength);
+    }
+
+    #[test]
+    fn parse_vs_parse_allow_trailing() {
+        let mut skel_hdr = Vec::with_capacity(128);
+        skel_hdr.extend_from_slice(&0u32.to_le_bytes());
+        skel_hdr.resize(128, 0);
+        let skeleton = container_chunk(ids::SKELETON, &[data_chunk(ids::BONE_COUNT, &skel_hdr)]);
+
+        let conn_count = [
+            mini_chunk(ids::CONNECTION_COUNT_OBJECT, &0u32.to_le_bytes()),
+            mini_chunk(ids::CONNECTION_COUNT_PROXY, &0u32.to_le_bytes()),
+        ]
+        .concat();
+        let connections =
+            container_chunk(ids::CONNECTION, &[data_chunk(ids::CONNECTION_COUNT, &conn_count)]);
+
+        let mut with_trailing = [skeleton, connections].concat();
+        let valid_end = with_trailing.len();
+        with_trailing.extend_from_slice(&[0u8; 32]);
+
+        let err = AloFile::parse(&with_trailing).expect_err("strict parse should reject tail");
+        assert_eq!(err.kind(), petro_chunked::error::ChunkErrorKind::WrongDataLength);
+        assert_eq!(err.pos(), Some(valid_end));
+
+        let alo = AloFile::parse_allow_trailing(&with_trailing)
+            .expect("lenient parse should allow trailing bytes after Connections");
+        assert!(alo.skeleton.bones.is_empty());
+        assert!(alo.objects.is_empty());
     }
 }

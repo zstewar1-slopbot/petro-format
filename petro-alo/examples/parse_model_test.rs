@@ -33,6 +33,9 @@ bitflags! {
 
 #[derive(Parser)]
 struct Args {
+    /// Allow and warn on trailing bytes after the end of the ALO root structure.
+    #[arg(long)]
+    allow_trailing: bool,
     /// The ALO files to parse.
     files: Vec<PathBuf>,
 }
@@ -52,7 +55,12 @@ fn main() {
                 exit(1);
             }
         };
-        let alo = match AloFile::parse(&content) {
+        let parse_res = if args.allow_trailing {
+            AloFile::parse_allow_trailing(&content)
+        } else {
+            AloFile::parse(&content)
+        };
+        let alo = match parse_res {
             Ok(alo) => alo,
             Err(err) => {
                 eprintln!("failed to parse {}: {err:#}", file.display());

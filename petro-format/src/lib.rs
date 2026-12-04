@@ -24,7 +24,10 @@ mod tests {
     #[cfg(feature = "alo")]
     #[test]
     fn reexports_alo() {
-        let alo = crate::alo::AloFile::parse(&[]).expect("empty ALO bytes parse as empty model");
+        assert!(crate::alo::AloFile::parse(&[]).is_err());
+        let empty_particle = [0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
+        let alo =
+            crate::alo::AloFile::parse(&empty_particle).expect("minimal particle ALO should parse");
         assert!(alo.objects.is_empty());
     }
 

@@ -12,6 +12,7 @@ repository = "https://github.com/bytemanzer/petro-format"
 bitflags.workspace = true
 glam.workspace = true
 petro-chunked = { workspace = true, features = ["glam"] }
+tracing.workspace = true
 
 [dev-dependencies]
 clap.workspace = true

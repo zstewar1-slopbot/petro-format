@@ -16,8 +16,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 crc32fast = "1.5.5"
 glam = "0.33.12"
 globset = "0.4.22"
-petro-meg = { version = "1.1.2", path = "petro-meg" }
+petro-alo = { version = "0.1.0", path = "petro-alo" }
 petro-chunked = { version = "0.1.0", path = "petro-chunked" }
+petro-meg = { version = "1.1.2", path = "petro-meg" }
 regex = "1.13.2"
 thiserror = "2.0.21"
 tracing = "0.1.44"

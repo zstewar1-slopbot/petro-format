@@ -2,7 +2,20 @@
 name = "petro-format"
 version = "0.1.0"
 edition = "2024"
+description = "Umbrella crate re-exporting Petroglyph file format libraries (MEGA, ALO/ALA, and chunked)"
 license.workspace = true
+readme = "../README.md"
+keywords = ["gamedev", "petroglyph", "meg", "alo", "ala"]
 categories.workspace = true
+repository = "https://github.com/bytemanzer/petro-format"
+
+[features]
+default = ["alo", "chunked", "meg"]
+alo = ["dep:petro-alo"]
+chunked = ["dep:petro-chunked"]
+meg = ["dep:petro-meg"]
 
 [dependencies]
+petro-alo = { workspace = true, optional = true }
+petro-chunked = { workspace = true, optional = true }
+petro-meg = { workspace = true, optional = true }

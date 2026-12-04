@@ -196,3 +196,29 @@ impl Display for DecodingVertex {
         write!(f, "while decoding vertex {}", self.0)
     }
 }
+
+/// Context message saying the bone animation index being decoded.
+#[derive(Debug)]
+pub(crate) struct DecodingBoneAnimation(
+    /// Index of the bone animation entry being decoded.
+    pub usize,
+);
+
+impl Display for DecodingBoneAnimation {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "while decoding bone animation {}", self.0)
+    }
+}
+
+/// Context message saying the bone animation index being resolved from packed tracks.
+#[derive(Debug)]
+pub(crate) struct ValidatingBoneAnimation(
+    /// Index of the bone animation entry being validated.
+    pub usize,
+);
+
+impl Display for ValidatingBoneAnimation {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "while resolving bone animation {}", self.0)
+    }
+}

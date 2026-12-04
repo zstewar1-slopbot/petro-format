@@ -12,7 +12,7 @@ use petro_chunked::error::{
 };
 use petro_chunked::one_of;
 
-// use crate::animations::BoneAnimation;
+use crate::animations::{AlaRoot, BoneAnimation};
 use crate::connections::{Connections, ObjectConnection, ProxyConnection};
 use crate::context::{
     ValidatingObjectConnection, ValidatingProxyConnection, ValidatingSubmesh, decoding_light,
@@ -23,7 +23,7 @@ use crate::object::light::Light;
 use crate::object::mesh::Mesh;
 use crate::skeleton::Skeleton;
 
-// pub mod animations;
+pub mod animations;
 mod connections;
 mod context;
 mod ids;
@@ -257,76 +257,40 @@ fn attach_proxies(proxies: &[ProxyConnection], skeleton: &mut Skeleton) -> Resul
     })
 }
 
-// /// An ALA animation file.
-// #[derive(Debug)]
-// pub struct AlaFile {
-//     /// Number of animation frames per second.
-//     pub fps: f32,
-//     /// Animations to apply to various bones.
-//     pub bone_animations: Vec<BoneAnimation>,
-// }
-//
-// impl AlaFile {
-//     pub fn parse(bytes: &[u8]) -> Result<Self, AloError> {
-//         let mut chunks = iter_chunks(bytes);
-//         let root = chunks
-//             .expect_chunk(ids::ANIMATION_ROOT)
-//             .context("Getting the root animation chunk from the ALA file")?;
-//
-//         chunks
-//             .expect_empty()
-//             .context("Expected only one top-level chunk")?;
-//
-//         let mut chunks = root
-//             .children()
-//             .context("Getting the children of the root chunk")?;
-//
-//         #[derive(Error, Debug, Copy, Clone)]
-//         #[error("Getting the header (chunk 0x00001001")]
-//         struct AnimationHeaderCtx;
-//
-//         let (
-//             U32Usize(num_frames),
-//             fps,
-//             U32Usize(num_bones),
-//             rot_frame_size,
-//             tra_frame_size,
-//             sca_frame_size,
-//         ) = chunks
-//             .expect_chunk(ids::ANIMATION_HEADER)
-//             .context(AnimationHeaderCtx)?
-//             .data()
-//             .context(AnimationHeaderCtx)?
-//             .as_mini_chunks()
-//             .expect_sequence((
-//                 minichunk::require(ids::ANIMATION_HEADER_NUM_FRAMES),
-//                 minichunk::require::<f32>(ids::ANIMATION_HEADER_FPS),
-//                 minichunk::require(ids::ANIMATION_HEADER_NUM_BONES),
-//                 minichunk::opt(ids::ANIMATION_HEADER_ROT_FRAME_SIZE),
-//                 minichunk::opt(ids::ANIMATION_HEADER_TRA_FRAME_SIZE),
-//                 minichunk::opt(ids::ANIMATION_HEADER_SCA_FRAME_SIZE),
-//             ))
-//             .context(AnimationHeaderCtx)?;
-//         Ok(match (rot_frame_size, tra_frame_size, sca_frame_size) {
-//             (None, None, None) => Self::parse_v1(chunks, num_frames, fps, num_bones)?,
-//             (
-//                 Some(U32Usize(rot_frame_size)),
-//                 Some(U32Usize(tra_frame_size)),
-//                 Some(U32Usize(sca_frame_size)),
-//             ) => Self::parse_v2(
-//                 chunks,
-//                 num_frames,
-//                 fps,
-//                 num_bones,
-//                 rot_frame_size,
-//                 tra_frame_size,
-//                 sca_frame_size,
-//             )?,
-//             (_, _, _) => Err(FormatError::MixedAnimationFormats)?,
-//         })
-//     }
-// }
-//
+/// An ALA animation file.
+#[derive(Debug, Clone)]
+pub struct AlaFile {
+    /// Number of animation frames in this clip.
+    pub num_frames: usize,
+    /// Number of animation frames per second.
+    pub fps: f32,
+    /// Animations to apply to various bones.
+    pub bone_animations: Vec<BoneAnimation>,
+}
+
+impl AlaFile {
+    /// Parse an [`AlaFile`] from a slice containing the full file.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ChunkError> {
+        petro_chunked::decode::<Self>(bytes)
+    }
+}
+
+impl FormatDescription for AlaFile {
+    fn fmt(f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(if f.alternate() {
+            "an ALA animation file"
+        } else {
+            "AlaFile"
+        })
+    }
+}
+
+impl<'b> FromCursor<'b> for AlaFile {
+    fn take_from(cursor: &mut Cursor<'b>) -> Result<Self, ChunkError> {
+        let AlaRoot(ala) = cursor.take_chunk_children(ids::ANIMATION_ROOT)?;
+        Ok(ala)
+    }
+}
 
 #[cfg(test)]
 mod tests {

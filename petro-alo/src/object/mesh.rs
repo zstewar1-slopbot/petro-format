@@ -242,7 +242,7 @@ impl<'b> FromCursor<'b> for SubmeshData {
 
         let SubmeshHeader { num_verts, num_primitives } =
             cursor.take_chunk_data(ids::SUBMESH_INFO)?;
-        let vertex_format = cursor.take_chunk_data(ids::SUBMESH_VERTEX_FORMAT)?;
+        let mut vertex_format = cursor.take_chunk_data(ids::SUBMESH_VERTEX_FORMAT)?;
         let mut primitives = None;
         let mut vertex_data = None;
         let mut bone_mappings = None;
@@ -302,10 +302,18 @@ impl<'b> FromCursor<'b> for SubmeshData {
         }
 
         let primitives = primitives.require_chunk(ids::SUBMESH_INDEX_BUF, cursor.pos())?;
-        let vertex_data = vertex_data
+        let (mut vertex_data, raw_bone_indices) = vertex_data
             .require("a vertex buffer chunk (0x00010005 or 0x00010007)", cursor.pos())?;
         let bone_mappings = bone_mappings.unwrap_or_default();
-        validate_bone_indices(&vertex_data.bone_indices, bone_mappings.len())?;
+        if bone_mappings.is_empty() {
+            // Some models assign a skinned shader/vertex format to a static mesh without emitting a
+            // bone mapping table (0x00010006). Demote those submeshes to unskinned/static.
+            vertex_format.remove(VertexFormat::Bones);
+            vertex_data.bone_weights = Vec::new();
+        } else {
+            vertex_data.bone_indices =
+                validate_and_squash_bone_indices(&raw_bone_indices, bone_mappings.len())?;
+        }
 
         Ok(Self {
             vertex_format,
@@ -496,24 +504,36 @@ impl SubmeshVertexData {
         }
     }
 
-    /// Take vertex data for the given number of verts of the specified version from the cursor.
+    /// Take vertex data for the given number of verts of the specified version from the cursor,
+    /// returning the vertex buffers and any raw 32-bit bone indices to be validated once the bone
+    /// mapping table has been read.
     fn take_from<const V2: bool>(
         cursor: &mut Cursor<'_>,
         num_verts: usize,
         vertex_format: VertexFormat,
-    ) -> Result<Self, ChunkError> {
+    ) -> Result<(Self, Vec<[u32; 4]>), ChunkError> {
         let mut res = Self::with_capacity(num_verts, vertex_format);
+        let mut raw_bone_indices =
+            Vec::with_capacity(if vertex_format.contains(VertexFormat::Bones) {
+                num_verts
+            } else {
+                0
+            });
         for idx in 0..num_verts {
             cursor.take_with_ctx(DecodingVertex(idx), |cursor| {
-                res.push_vertex(Vertex::take_from::<V2>(cursor)?, vertex_format)?;
+                let vertex = Vertex::take_from::<V2>(cursor)?;
+                if vertex_format.contains(VertexFormat::Bones) {
+                    raw_bone_indices.push(vertex.bone_indices);
+                }
+                res.push_vertex(vertex, vertex_format);
                 Ok(())
             })?;
         }
-        Ok(res)
+        Ok((res, raw_bone_indices))
     }
 
     /// Push a vertex to the vertex buffer, only copying fields indicated by the vertex format.
-    fn push_vertex(&mut self, vertex: Vertex, format: VertexFormat) -> Result<(), ChunkError> {
+    fn push_vertex(&mut self, vertex: Vertex, format: VertexFormat) {
         trait PushIf<T> {
             fn push_if(&mut self, cond: bool, val: T);
         }
@@ -532,26 +552,8 @@ impl SubmeshVertexData {
         self.tangents.push_if(format.contains(VertexFormat::TangentBinormals), vertex.tangent);
         self.binormals.push_if(format.contains(VertexFormat::TangentBinormals), vertex.binormal);
         self.colors.push_if(format.contains(VertexFormat::Colors), vertex.color);
-        if format.contains(VertexFormat::Bones) {
-            self.bone_indices.push(squash_bone_indices(vertex.bone_indices)?);
-        }
         self.bone_weights.push_if(format.contains(VertexFormat::Bones), vertex.bone_weights);
-        Ok(())
     }
-}
-
-/// Squashes bone indices from 32 bits to 16. Only 24 bone mappings are allowed per submesh anyway,
-/// so there's no loss, but we could hit out-of-range values.
-fn squash_bone_indices([a, b, c, d]: [u32; 4]) -> Result<[u16; 4], ChunkError> {
-    fn squash(val: u32) -> Result<u16, ChunkError> {
-        val.try_into().map_err(|_| {
-            ChunkError::new_unanchored(
-                ChunkErrorKind::InvalidValue,
-                format!("bone index {val} too large to fit into u16"),
-            )
-        })
-    }
-    Ok([squash(a)?, squash(b)?, squash(c)?, squash(d)?])
 }
 
 struct Vertex {
@@ -597,15 +599,17 @@ impl Vertex {
 }
 
 /// Bone indices in the vertex buffers point to the bone mapping table, which points to the
-/// skeleton. We check here that the mapped indices are in range for the number of mapped bones in
-/// that middle table.
-fn validate_bone_indices(
-    bone_indices: &[[u16; 4]],
+/// skeleton. Validate that each mapped index is in range for `num_mapped_bones` and squash from
+/// 32 bits down to 16 bits (submeshes only use up to ~24 bone mappings).
+fn validate_and_squash_bone_indices(
+    raw_bone_indices: &[[u32; 4]],
     num_mapped_bones: usize,
-) -> Result<(), ChunkError> {
+) -> Result<Vec<[u16; 4]>, ChunkError> {
+    let mut out = Vec::with_capacity(raw_bone_indices.len());
     with_unanchored_context("while validating per-vertex bone indices", || {
-        for_each_unanchored_ctx(bone_indices, ValidatingVertexBoneIdx, |bone_indices| {
-            for (idx, &bone_idx) in bone_indices.iter().enumerate() {
+        for_each_unanchored_ctx(raw_bone_indices, ValidatingVertexBoneIdx, |indices| {
+            let mut squashed = [0u16; 4];
+            for (idx, (&bone_idx, dst)) in indices.iter().zip(&mut squashed).enumerate() {
                 if bone_idx as usize >= num_mapped_bones {
                     return Err(ChunkError::new_unanchored(
                         ChunkErrorKind::InvalidValue,
@@ -615,10 +619,18 @@ fn validate_bone_indices(
                         ),
                     ));
                 }
+                *dst = u16::try_from(bone_idx).map_err(|_| {
+                    ChunkError::new_unanchored(
+                        ChunkErrorKind::InvalidValue,
+                        format!("bone index {bone_idx} too large to fit into u16"),
+                    )
+                })?;
             }
+            out.push(squashed);
             Ok(())
         })
-    })
+    })?;
+    Ok(out)
 }
 
 /// Submesh shader configuration.

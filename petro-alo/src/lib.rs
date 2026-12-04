@@ -300,6 +300,7 @@ mod tests {
     use crate::ids;
     use crate::object::Object;
     use crate::object::light::LightType;
+    use crate::object::mesh::VertexFormat;
 
     fn data_chunk(id: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + payload.len());
@@ -440,5 +441,116 @@ mod tests {
         let alo = AloFile::parse(&particle_alo).expect("particle ALO should be accepted");
         assert!(alo.skeleton.bones.is_empty());
         assert!(alo.objects.is_empty());
+    }
+
+    #[test]
+    fn demotes_skinned_submesh_without_bone_mapping_table() {
+        let mut skel_hdr = Vec::with_capacity(128);
+        skel_hdr.extend_from_slice(&1u32.to_le_bytes());
+        skel_hdr.resize(128, 0);
+
+        let mut bone_v2 = Vec::with_capacity(60);
+        bone_v2.extend_from_slice(&u32::MAX.to_le_bytes());
+        bone_v2.extend_from_slice(&1u32.to_le_bytes());
+        bone_v2.extend_from_slice(&0u32.to_le_bytes());
+        for row in [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ] {
+            for v in row {
+                bone_v2.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let skeleton = container_chunk(
+            ids::SKELETON,
+            &[
+                data_chunk(ids::BONE_COUNT, &skel_hdr),
+                container_chunk(
+                    ids::BONE,
+                    &[
+                        data_chunk(ids::BONE_NAME, b"Root\0"),
+                        data_chunk(ids::BONE_V2, &bone_v2),
+                    ],
+                ),
+            ],
+        );
+
+        let mut mesh_info = Vec::with_capacity(128);
+        mesh_info.extend_from_slice(&1u32.to_le_bytes()); // submesh_count = 1
+        mesh_info.resize(128, 0);
+
+        let mut submesh_info = Vec::with_capacity(128);
+        submesh_info.extend_from_slice(&3u32.to_le_bytes()); // num_verts = 3
+        submesh_info.extend_from_slice(&1u32.to_le_bytes()); // num_primitives = 1
+        submesh_info.resize(128, 0);
+
+        // 3 v2 vertices (144 bytes each) with placeholder bone_indices=[0; 4], bone_weights=[1,0,0,0]
+        let mut vbuf = Vec::with_capacity(3 * 144);
+        for _ in 0..3 {
+            let start = vbuf.len();
+            vbuf.resize(start + 144, 0);
+            vbuf[start + 128..start + 132].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        let mut ibuf = Vec::with_capacity(6);
+        for idx in [0u16, 1, 2] {
+            ibuf.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        let mesh = container_chunk(
+            ids::MESH,
+            &[
+                data_chunk(ids::MESH_NAME, b"TurretHead\0"),
+                data_chunk(ids::MESH_INFO, &mesh_info),
+                container_chunk(
+                    ids::SUBMESH_MATERIAL,
+                    &[data_chunk(
+                        ids::SUBMESH_MATERIAL_SHADER_NAME,
+                        b"RSkinGloss.fx\0",
+                    )],
+                ),
+                container_chunk(
+                    ids::SUBMESH_DATA,
+                    &[
+                        data_chunk(ids::SUBMESH_INFO, &submesh_info),
+                        data_chunk(ids::SUBMESH_VERTEX_FORMAT, b"alD3dVertRSkinNU2\0"),
+                        data_chunk(ids::SUBMESH_VERTEX_BUF_V2, &vbuf),
+                        data_chunk(ids::SUBMESH_INDEX_BUF, &ibuf),
+                    ],
+                ),
+            ],
+        );
+
+        let conn_count = [
+            mini_chunk(ids::CONNECTION_COUNT_OBJECT, &1u32.to_le_bytes()),
+            mini_chunk(ids::CONNECTION_COUNT_PROXY, &0u32.to_le_bytes()),
+        ]
+        .concat();
+        let obj_conn = [
+            mini_chunk(ids::CONNECTION_OBJECT_OBJ, &0u32.to_le_bytes()),
+            mini_chunk(ids::CONNECTION_OBJECT_BONE, &0u32.to_le_bytes()),
+        ]
+        .concat();
+        let connections = container_chunk(
+            ids::CONNECTION,
+            &[
+                data_chunk(ids::CONNECTION_COUNT, &conn_count),
+                data_chunk(ids::CONNECTION_OBJECT, &obj_conn),
+            ],
+        );
+
+        let file_bytes = [skeleton, mesh, connections].concat();
+        let alo = AloFile::parse(&file_bytes).expect("unmapped skinned submesh should demote");
+        let Object::Mesh(mesh) = &alo.objects[0] else {
+            panic!("expected mesh object");
+        };
+        let submesh = &mesh.submeshes[0];
+        assert_eq!(
+            submesh.vertex_format,
+            VertexFormat::Positions | VertexFormat::Normals | VertexFormat::TexCoords
+        );
+        assert!(submesh.bone_mappings.is_empty());
+        assert!(submesh.vertex_data.bone_indices.is_empty());
+        assert!(submesh.vertex_data.bone_weights.is_empty());
     }
 }

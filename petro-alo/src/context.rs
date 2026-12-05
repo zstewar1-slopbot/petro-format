@@ -54,6 +54,45 @@ impl Display for ValidatingSubmesh {
     }
 }
 
+/// Context message for decoding the object connection at the specified index.
+#[derive(Debug)]
+pub(crate) struct DecodingObjectConnection(
+    /// Index of the object connection being decoded.
+    pub usize,
+);
+
+impl Display for DecodingObjectConnection {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "while decoding object connection {}", self.0)
+    }
+}
+
+/// Context message for decoding the proxy connection at the specified index.
+#[derive(Debug)]
+pub(crate) struct DecodingProxyConnection(
+    /// Index of the proxy connection being decoded.
+    pub usize,
+);
+
+impl Display for DecodingProxyConnection {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "while decoding proxy connection {}", self.0)
+    }
+}
+
+/// Context message for decoding the dazzle connection at the specified index.
+#[derive(Debug)]
+pub(crate) struct DecodingDazzleConnection(
+    /// Index of the dazzle connection being decoded.
+    pub usize,
+);
+
+impl Display for DecodingDazzleConnection {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "while decoding dazzle connection {}", self.0)
+    }
+}
+
 /// Context message for validating the object connection at the specified index.
 #[derive(Debug)]
 pub(crate) struct ValidatingObjectConnection(

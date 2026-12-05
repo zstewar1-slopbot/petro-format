@@ -1,58 +1,69 @@
-use anyhow::Context;
-use petro_chunked::ChunkContent;
-use petro_chunked::byteblock::ConvertBytes;
-use thiserror::Error;
+use std::fmt;
 
+use petro_chunked::chunk::Chunk;
+use petro_chunked::cursor::{Cursor, FromCursor};
+use petro_chunked::error::message::{FormatDescription, named_chunk};
+use petro_chunked::error::{ChunkError, RequireExt};
+use petro_chunked::minichunk::MiniChunk;
+use petro_chunked::wireformat::{Bool32, Usize32};
+use petro_chunked::{named_mini_chunk_id, one_of};
+
+use crate::context::{DecodingDazzleConnection, DecodingObjectConnection, DecodingProxyConnection};
 use crate::ids;
-use crate::primitives::{U32Bool, U32Usize};
+use crate::skeleton::Proxy;
 
 /// Connections found in the ALO file.
+#[derive(Debug)]
 pub(crate) struct Connections {
     pub(crate) objects: Vec<ObjectConnection>,
     pub(crate) proxies: Vec<ProxyConnection>,
 }
 
-impl Connections {
-    pub(crate) fn parse(content: ChunkContent) -> anyhow::Result<Self> {
-        let mut chunks = content.children().context("parsing connections")?;
+impl FormatDescription for Connections {
+    fn fmt(f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(if f.alternate() {
+            "an ALO connections block"
+        } else {
+            "Connections"
+        })
+    }
+}
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the connection counts (chunk 00000601)")]
-        struct ConnCountCtx;
-        let chunk = chunks.expect_chunk(ids::CONNECTION_COUNT).context(ConnCountCtx)?;
-        let ConnectionCount { object_count, proxy_count } =
-            ConnectionCount::parse(chunk.content()).context(ConnCountCtx)?;
+impl<'b> FromCursor<'b> for Connections {
+    fn take_from(cursor: &mut Cursor<'b>) -> Result<Self, ChunkError> {
+        let ConnectionCount { object_count, proxy_count, dazzle_count } =
+            cursor.take_chunk_data(ids::CONNECTION_COUNT)?;
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing object connection {object_idx} / {object_count}")]
-        struct ObjectCtx {
-            object_count: usize,
-            object_idx: usize,
-        }
         let mut objects = Vec::with_capacity(object_count);
-        for object_idx in 0..object_count {
-            let ctx = ObjectCtx { object_count, object_idx };
-            let chunk = chunks.expect_chunk(ids::CONNECTION_OBJECT).context(ctx)?;
-            let object = ObjectConnection::parse(chunk.content()).context(ctx)?;
-            objects.push(object)
-        }
-
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing proxy connection {proxy_idx} / {proxy_count}")]
-        struct ProxyCtx {
-            proxy_count: usize,
-            proxy_idx: usize,
+        for idx in 0..object_count {
+            cursor.take_with_ctx(DecodingObjectConnection(idx), |cursor| {
+                let object = cursor.take_chunk_data(ids::CONNECTION_OBJECT)?;
+                objects.push(object);
+                Ok(())
+            })?;
         }
 
         let mut proxies = Vec::with_capacity(proxy_count);
-        for proxy_idx in 0..proxy_count {
-            let ctx = ProxyCtx { proxy_count, proxy_idx };
-            let chunk = chunks.expect_chunk(ids::CONNECTION_PROXY).context(ctx)?;
-            let proxy = ProxyConnection::parse(chunk.content()).context(ctx)?;
-            proxies.push(proxy);
+        for idx in 0..proxy_count {
+            cursor.take_with_ctx(DecodingProxyConnection(idx), |cursor| {
+                let proxy = cursor.take_chunk_data(ids::CONNECTION_PROXY)?;
+                proxies.push(proxy);
+                Ok(())
+            })?;
         }
 
-        chunks.expect_empty().context("after parsing connections")?;
+        for idx in 0..dazzle_count {
+            cursor.take_with_ctx(DecodingDazzleConnection(idx), |cursor| {
+                let chunk: Chunk = cursor.take()?;
+                if chunk.id() != ids::CONNECTION_DAZZLE {
+                    return Err(
+                        chunk.expected(named_chunk(ids::CONNECTION_DAZZLE, "DazzleConnection"))
+                    );
+                }
+                // We ignore dazzle connections for now.
+                Ok(())
+            })?;
+        }
 
         Ok(Self { objects, proxies })
     }
@@ -61,69 +72,88 @@ impl Connections {
 struct ConnectionCount {
     object_count: usize,
     proxy_count: usize,
+    dazzle_count: usize,
 }
 
-impl ConnectionCount {
-    fn parse(content: ChunkContent) -> anyhow::Result<Self> {
-        let mut mini_chunks = content.data()?.as_mini_chunks();
+impl FormatDescription for ConnectionCount {
+    fn fmt(f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(if f.alternate() {
+            "the connection counts header"
+        } else {
+            "ConnectionCount"
+        })
+    }
+}
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the object count (mini-chunk 01)")]
-        struct ObjCountCtx;
+impl<'b> FromCursor<'b> for ConnectionCount {
+    fn take_from(cursor: &mut Cursor<'b>) -> Result<Self, ChunkError> {
+        named_mini_chunk_id!(ObjectCount = ids::CONNECTION_COUNT_OBJECT, "object_count");
+        named_mini_chunk_id!(ProxyCount = ids::CONNECTION_COUNT_PROXY, "proxy_count");
+        named_mini_chunk_id!(DazzleCount = ids::CONNECTION_COUNT_DAZZLE, "dazzle_count");
 
-        let U32Usize(object_count) = mini_chunks
-            .expect_chunk(ids::CONNECTION_COUNT_OBJECT)
-            .context(ObjCountCtx)?
-            .convert()
-            .context(ObjCountCtx)?;
+        let mut object_count: Option<Usize32> = None;
+        let mut proxy_count: Option<Usize32> = None;
+        let mut dazzle_count: Option<Usize32> = None;
+        while !cursor.is_empty() {
+            let chunk: MiniChunk = cursor.take()?;
+            match chunk.id() {
+                ObjectCount::ID => chunk.collect_named(ObjectCount, &mut object_count)?,
+                ProxyCount::ID => chunk.collect_named(ProxyCount, &mut proxy_count)?,
+                DazzleCount::ID => chunk.collect_named(DazzleCount, &mut dazzle_count)?,
+                _ => return Err(chunk.expected(one_of!(ObjectCount, ProxyCount, DazzleCount))),
+            }
+        }
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the proxy count (mini-chunk 04)")]
-        struct ProxyCountCtx;
-
-        let U32Usize(proxy_count) = mini_chunks
-            .expect_chunk(ids::CONNECTION_COUNT_PROXY)
-            .context(ProxyCountCtx)?
-            .convert()
-            .context(ProxyCountCtx)?;
-        Ok(Self { object_count, proxy_count })
+        Ok(Self {
+            object_count: object_count.require(ObjectCount, cursor.pos())?.0,
+            proxy_count: proxy_count.require(ProxyCount, cursor.pos())?.0,
+            dazzle_count: dazzle_count.map(|c| c.0).unwrap_or(0),
+        })
     }
 }
 
 /// An object connection.
+#[derive(Debug)]
 pub(crate) struct ObjectConnection {
     pub(crate) object: usize,
     pub(crate) bone: usize,
 }
 
-impl ObjectConnection {
-    fn parse(content: ChunkContent) -> anyhow::Result<Self> {
-        let mut mini_chunks = content.data()?.as_mini_chunks();
+impl FormatDescription for ObjectConnection {
+    fn fmt(f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(if f.alternate() {
+            "an object-to-bone connection"
+        } else {
+            "ObjectConnection"
+        })
+    }
+}
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the object count (mini-chunk 01)")]
-        struct ObjIdxCtx;
+impl<'b> FromCursor<'b> for ObjectConnection {
+    fn take_from(cursor: &mut Cursor<'b>) -> Result<Self, ChunkError> {
+        named_mini_chunk_id!(ObjectIdx = ids::CONNECTION_OBJECT_OBJ, "object");
+        named_mini_chunk_id!(BoneIdx = ids::CONNECTION_OBJECT_BONE, "bone");
 
-        let U32Usize(object) = mini_chunks
-            .expect_chunk(ids::CONNECTION_OBJECT_OBJ)
-            .context(ObjIdxCtx)?
-            .convert()
-            .context(ObjIdxCtx)?;
+        let mut object: Option<Usize32> = None;
+        let mut bone: Option<Usize32> = None;
+        while !cursor.is_empty() {
+            let chunk: MiniChunk = cursor.take()?;
+            match chunk.id() {
+                ObjectIdx::ID => chunk.collect_named(ObjectIdx, &mut object)?,
+                BoneIdx::ID => chunk.collect_named(BoneIdx, &mut bone)?,
+                _ => return Err(chunk.expected(one_of!(ObjectIdx, BoneIdx))),
+            }
+        }
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the proxy count (mini-chunk 04)")]
-        struct BoneIdxCtx;
-
-        let U32Usize(bone) = mini_chunks
-            .expect_chunk(ids::CONNECTION_OBJECT_BONE)
-            .context(BoneIdxCtx)?
-            .convert()
-            .context(BoneIdxCtx)?;
-        Ok(Self { object, bone })
+        Ok(Self {
+            object: object.require(ObjectIdx, cursor.pos())?.0,
+            bone: bone.require(BoneIdx, cursor.pos())?.0,
+        })
     }
 }
 
 /// A proxy connection.
+#[derive(Debug)]
 pub(crate) struct ProxyConnection {
     pub(crate) proxy_name: String,
     pub(crate) bone: usize,
@@ -133,53 +163,65 @@ pub(crate) struct ProxyConnection {
     pub(crate) alt_decrease_stay_hidden: bool,
 }
 
-impl ProxyConnection {
-    fn parse(content: ChunkContent) -> anyhow::Result<Self> {
-        let mut mini_chunks = content.data()?.as_mini_chunks();
+impl FormatDescription for ProxyConnection {
+    fn fmt(f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(if f.alternate() {
+            "a proxy-to-bone connection"
+        } else {
+            "ProxyConnection"
+        })
+    }
+}
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the proxy name (mini-chunk 05)")]
-        struct PNameCtx;
-        let proxy_name = mini_chunks
-            .expect_chunk(ids::CONNECTION_PROXY_NAME)
-            .context(PNameCtx)?
-            .convert()
-            .context(PNameCtx)?;
+impl<'b> FromCursor<'b> for ProxyConnection {
+    fn take_from(cursor: &mut Cursor<'b>) -> Result<Self, ChunkError> {
+        named_mini_chunk_id!(ProxyName = ids::CONNECTION_PROXY_NAME, "proxy_name");
+        named_mini_chunk_id!(BoneIdx = ids::CONNECTION_PROXY_BONE, "bone");
+        named_mini_chunk_id!(Hidden = ids::CONNECTION_PROXY_HIDDEN, "hidden");
+        named_mini_chunk_id!(
+            AltDecreaseStayHidden = ids::CONNECTION_PROXY_ADSH,
+            "alt_decrease_stay_hidden"
+        );
 
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the proxy bone (mini-chunk 06)")]
-        struct PBoneCtx;
-        let U32Usize(bone) = mini_chunks
-            .expect_chunk(ids::CONNECTION_PROXY_BONE)
-            .context(PBoneCtx)?
-            .convert()
-            .context(PBoneCtx)?;
-
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the proxy hidden (mini-chunk 07)")]
-        struct PHiddenCtx;
-        let U32Bool(hidden) = mini_chunks
-            .try_expect_chunk(ids::CONNECTION_PROXY_HIDDEN)
-            .context(PHiddenCtx)?
-            .map(|data| data.convert())
-            .unwrap_or(Ok(U32Bool(false)))
-            .context(PHiddenCtx)?;
-
-        #[derive(Error, Debug, Copy, Clone)]
-        #[error("parsing the proxy alt-decrease-stay-hidden (mini-chunk 08)")]
-        struct PADSHCtx;
-        let U32Bool(alt_decrease_stay_hidden) = mini_chunks
-            .try_expect_chunk(ids::CONNECTION_PROXY_ADSH)
-            .context(PADSHCtx)?
-            .map(|data| data.convert())
-            .unwrap_or(Ok(U32Bool(false)))
-            .context(PADSHCtx)?;
+        let mut proxy_name: Option<String> = None;
+        let mut bone: Option<Usize32> = None;
+        let mut hidden: Option<Bool32> = None;
+        let mut alt_decrease_stay_hidden: Option<Bool32> = None;
+        while !cursor.is_empty() {
+            let chunk: MiniChunk = cursor.take()?;
+            match chunk.id() {
+                ProxyName::ID => chunk.collect_named(ProxyName, &mut proxy_name)?,
+                BoneIdx::ID => chunk.collect_named(BoneIdx, &mut bone)?,
+                Hidden::ID => chunk.collect_named(Hidden, &mut hidden)?,
+                AltDecreaseStayHidden::ID => {
+                    chunk.collect_named(AltDecreaseStayHidden, &mut alt_decrease_stay_hidden)?
+                }
+                _ => {
+                    return Err(chunk.expected(one_of!(
+                        ProxyName,
+                        BoneIdx,
+                        Hidden,
+                        AltDecreaseStayHidden
+                    )));
+                }
+            }
+        }
 
         Ok(Self {
-            proxy_name,
-            bone,
-            hidden,
-            alt_decrease_stay_hidden,
+            proxy_name: proxy_name.require(ProxyName, cursor.pos())?,
+            bone: bone.require(BoneIdx, cursor.pos())?.0,
+            hidden: hidden.map(|b| b.0).unwrap_or(false),
+            alt_decrease_stay_hidden: alt_decrease_stay_hidden.map(|b| b.0).unwrap_or(false),
         })
+    }
+}
+
+impl From<&ProxyConnection> for Proxy {
+    fn from(conn: &ProxyConnection) -> Self {
+        Self {
+            name: conn.proxy_name.clone(),
+            hidden: conn.hidden,
+            alt_decrease_stay_hidden: conn.alt_decrease_stay_hidden,
+        }
     }
 }
